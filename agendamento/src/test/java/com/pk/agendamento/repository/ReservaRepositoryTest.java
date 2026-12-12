@@ -5,8 +5,13 @@ import com.pk.agendamento.domain.Usuario;
 import com.pk.agendamento.domain.enums.Status;
 import com.pk.agendamento.domain.enums.Tipo;
 import com.pk.agendamento.domain.enums.UserRole;
+import net.bytebuddy.asm.Advice;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvFileSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
@@ -36,22 +41,29 @@ class ReservaRepositoryTest {
     @Autowired
     private UsuarioRepository usuarioRepository;
 
+    private Usuario usuarioPadrao;
+
+    @BeforeEach
+    void setUp(){
+        usuarioPadrao = usuarioRepository.save(new Usuario().builder()
+                        .nome("Pedro")
+                        .email("macaco@gmail.com")
+                        .senha("macaco123")
+                        .roleUsuario(UserRole.USER)
+                        .build()
+                );
+    }
+
     @Test
     @DisplayName("Deve salvar reserva com sucesso aplicando Flyway v1 e v2")
     void deveSalvarReservaComSucesso() {
-        Usuario usuario = usuarioRepository.save(
-                Usuario.builder().nome("Pedro").email("macaco@gmail.com").senha("macaco123").roleUsuario(UserRole.USER).build()
-        );
+        Reserva reserva = (criarReserva(
+                LocalDateTime.of(2026, 05, 25, 10,0),
+                LocalDateTime.of(2026, 05, 27, 10, 0),
+                Status.PENDENTE
+        ));
 
-        Reserva reserva = new Reserva();
-        reserva.setUsuario(usuario);
-        reserva.setStartDate(LocalDateTime.of(2026, 5, 25, 10, 0));
-        reserva.setEndDate(LocalDateTime.of(2026, 5, 27, 10, 0));
-        reserva.setStatus(Status.PENDENTE);
-        reserva.setLocal("Rua taltaltal");
-        reserva.setTipo(Tipo.SERENATA);
-
-        Reserva salva = reservaRepository.save(reserva);
+        Reserva salva = reservaRepository.saveAndFlush(reserva);
 
         assertThat(salva.getId()).isNotNull();
         assertThat(salva.getCreatedAt()).isNotNull();
@@ -60,102 +72,75 @@ class ReservaRepositoryTest {
     @Test
     @DisplayName("Deve falhar quando o end_date for menor que o start_date")
     void deveFalaharQuandoDataFinalForInvalida(){
-        Usuario usuario = usuarioRepository.save(
-                Usuario.builder().nome("Pedro").email("macaco@gmail.com").senha("macaco123").roleUsuario(UserRole.USER).build()
-        );
-
-        Reserva reservaInvalida = new Reserva();
-        reservaInvalida.setUsuario(usuario);
-        reservaInvalida.setStartDate(LocalDateTime.of(2026, 5, 25, 10, 0));
-        reservaInvalida.setEndDate(LocalDateTime.of(2026, 5, 25, 8, 0));
-        reservaInvalida.setStatus(Status.APROVADA);
-        reservaInvalida.setLocal("Rua taltaltal");
-        reservaInvalida.setTipo(Tipo.SERENATA);
+        Reserva reservaInvalida = (criarReserva(
+                LocalDateTime.of(2026, 05, 10, 10,0),
+                LocalDateTime.of(2026, 05, 8, 10, 0),
+                Status.PENDENTE
+        ));
 
         assertThatThrownBy(() -> reservaRepository.saveAndFlush(reservaInvalida))
                 .isInstanceOf(org.springframework.dao.InvalidDataAccessApiUsageException.class)
                 .hasRootCauseInstanceOf(IllegalArgumentException.class);
     }
 
-    @Test
-    @DisplayName("Deve salvar reserva passando com os casos de borsa")
-    void deveSalvarReservaComCasosDeBorda(){
-        Usuario usuario = usuarioRepository.save(
-                Usuario.builder().nome("Pedro").email("macaco@gmail.com").senha("macaco123").roleUsuario(UserRole.USER).build()
+    @ParameterizedTest(name = "{0}: [{1} até {2}] -> conflito esperadp = {3}")
+    @DisplayName("Deve validar casos de borda na query de conflito de periodo")
+    @CsvSource({
+            "Termina exatamente no inicio da reserva base, 2026-05-25T08:00, 2026-05-25T10:00, false",
+            "Começa exatemente no fim da reserva base,     2026-05-27T10:00, 2026-05-27T12:00, false",
+            "Sobrepoe 1 minuto no inicio,                  2026-05-25T09:00, 2026-05-25T10:01, true",
+            "Sobrepoe 1 minuto no fim,                     2026-05-27T09:59, 2026-05-27T11:00, true",
+            "Totalmente dentro da reserva base,            2026-05-26T10:00, 2026-05-26T12:00, true",
+            "Engloba totalmente a reserva base,            2026-05-25T08:00, 2026-05-27T12:00, true",
+            "Mesmo horaio exatado da reserva base,         2026-05-25T10:00, 2026-05-27T10:00, true"
+    })
+    void deveSalvarReservaComCasosDeBorda(String cenario, LocalDateTime inicioConsulta, LocalDateTime fimConsulta, boolean deveExistirConflito){
+        reservaRepository.saveAndFlush(criarReserva(
+                LocalDateTime.of(2026, 05, 25, 10, 0),
+                LocalDateTime.of(2026, 05, 27, 10, 0),
+                Status.APROVADA
+        ));
+
+        boolean existeConflito = reservaRepository.existsByPeriodoAndStatusIn(
+                inicioConsulta,
+                fimConsulta,
+                List.of(Status.APROVADA)
         );
 
-        Reserva reservaBase = criarReserva(usuario,
-                LocalDateTime.of(2026, 5, 25, 10, 0),
-                LocalDateTime.of(2026, 5, 27, 10, 0)
-        );
-
-        reservaRepository.saveAndFlush(reservaBase);
-
-
-        Reserva reservaBordaAntes = criarReserva(usuario,
-                LocalDateTime.of(2026, 5, 25, 8, 0),
-                LocalDateTime.of(2026, 5, 25, 10, 0)
-        );
-
-        Reserva reservaBordaDepois = criarReserva(usuario,
-                LocalDateTime.of(2026, 5, 27, 10, 0),
-                LocalDateTime.of(2026, 5, 27, 12, 0)
-        );
-
-        Reserva salvaAntes = reservaRepository.saveAndFlush(reservaBordaAntes);
-        Reserva salvaDepois = reservaRepository.saveAndFlush(reservaBordaDepois);
-
-        assertThat(salvaAntes.getId()).isNotNull();
-        assertThat(salvaDepois.getId()).isNotNull();
+        assertThat(existeConflito)
+                .as("Cenario: %s", cenario)
+                .isEqualTo(deveExistirConflito);
     }
 
-    @Test
-    @DisplayName("Reserva pendente ou cancelada no mesmo não deve dar conflito")
-    void reservaPendeteOuCanceladaNaoDaramConflito(){
-        Usuario usuario = usuarioRepository.save(
-                Usuario.builder().nome("Pedro").email("macaco@gmail.com").senha("macaco123").roleUsuario(UserRole.USER).build()
+    @ParameterizedTest(name = "Reserva com status {0} no mesmo horário não deve gerar conflito")
+    @DisplayName("Reservas pendentes ou canceladas não devem bloquear horário aprovado")
+    @CsvSource({
+            "PENDENTE",
+            "CANCELADA"
+    })
+    void reservaPendenteOuCanceladaNaoDeveGerarConflito(Status statusExistente) {
+        LocalDateTime inicio = LocalDateTime.of(2026, 5, 25, 10, 0);
+        LocalDateTime fim = LocalDateTime.of(2026, 5, 25, 12, 0);
+
+        reservaRepository.saveAndFlush(criarReserva(inicio, fim, statusExistente));
+
+        boolean conflito = reservaRepository.existsByPeriodoAndStatusIn(
+                inicio,
+                fim,
+                List.of(Status.APROVADA)
         );
 
-        Reserva resservaPendente = criarReserva(usuario,
-                LocalDateTime.of(2026, 5, 25, 10, 0),
-                LocalDateTime.of(2026, 5, 25, 12, 0));
-        resservaPendente.setStatus(Status.PENDENTE);
-        reservaRepository.saveAndFlush(resservaPendente);
-
-        Reserva reservaCancelada = criarReserva(usuario,
-                LocalDateTime.of(2026, 5, 27, 14, 0),
-                LocalDateTime.of(2026, 5, 27, 16, 0));
-        reservaCancelada.setStatus(Status.CANCELADA);
-        reservaRepository.saveAndFlush(reservaCancelada);
-
-        List<Status> statusQueBloqueiam = List.of(Status.APROVADA);
-
-        boolean conflitoPendente = reservaRepository.existsByPeriodoAndStatusIn(
-                LocalDateTime.of(2026, 5, 25, 10, 0),
-                LocalDateTime.of(2026, 5, 25, 12, 0),
-                statusQueBloqueiam
-        );
-
-        boolean conflitoCancelada = reservaRepository.existsByPeriodoAndStatusIn(
-                LocalDateTime.of(2026, 5, 25, 14, 0),
-                LocalDateTime.of(2026, 5, 25, 16, 0),
-                statusQueBloqueiam
-        );
-
-        assertThat(conflitoPendente).isFalse();
-        assertThat(conflitoCancelada).isFalse();
-
+        assertThat(conflito).isFalse();
     }
 
-    private Reserva criarReserva(Usuario usuario, LocalDateTime of, LocalDateTime of1) {
-        Reserva reserva = new Reserva();
-        reserva.setUsuario(usuario);
-        reserva.setStartDate(of);
-        reserva.setEndDate(of1);
-        reserva.setStatus(Status.PENDENTE);
-        reserva.setLocal("Rua taltaltal");
-        reserva.setTipo(Tipo.SERENATA);
-
-        return  reserva;
+    private Reserva criarReserva(LocalDateTime startDate, LocalDateTime endDate, Status status) {
+        return Reserva.builder()
+                .usuario(usuarioPadrao)
+                .startDate(startDate)
+                .endDate(endDate)
+                .status(status)
+                .local("Rua taltaltal")
+                .tipo(Tipo.SERENATA)
+                .build();
     }
 }
